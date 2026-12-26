@@ -30,9 +30,9 @@ class AtomicFactResult:
 
 
 def _segment(text: str) -> list[str]:
-    """Simple word segmentation: split on whitespace and CJK characters."""
+    """Simple word segmentation: words of any script, single CJK characters, punctuation."""
     tokens: list[str] = []
-    for token in re.findall(r"[一-鿿]|[a-zA-Z0-9]+|[^\s一-鿿]", text):
+    for token in re.findall(r"[一-鿿]|(?:(?![一-鿿_])\w)+|[^\s一-鿿]", text):
         token = token.strip()
         if token:
             tokens.append(token)
