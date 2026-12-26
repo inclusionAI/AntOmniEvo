@@ -376,42 +376,26 @@ class LocalCandidateStore(CandidateStore):
 
     @staticmethod
     def _try_repair_analysis_json(raw: str, fpath: str) -> RunAnalysis | None:
-        """Attempt to extract a valid RunAnalysis from malformed JSON text."""
-        from antomnievo.common.utils.analysis_parser import (
-            _extract_complete_json,
-        )
+        """Find a valid RunAnalysis in a file that is not plain JSON.
 
-        # Strategy 1: brace-tracking extraction for {"data_id": ...}
-        start = raw.find('{"data_id"')
-        if start == -1:
-            start = raw.find('{\n  "data_id"')
-        if start >= 0:
-            complete = _extract_complete_json(raw, start)
-            if complete:
-                try:
-                    data = json.loads(complete)
+        The model may wrap the object in text or code fences, use any key order
+        and indentation, or write a raw line break inside a string.
+        """
+        decoder = json.JSONDecoder(strict=False)
+        start = raw.find("{")
+        while start != -1:
+            try:
+                data, _ = decoder.raw_decode(raw, start)
+                if "data_id" in data:
                     entry = RunAnalysis.model_validate(data)
                     # Overwrite the file with valid JSON for future reads
                     with open(fpath, "w", encoding="utf-8") as f:
                         f.write(entry.model_dump_json(indent=2))
-                    logger.info(f"Repaired analysis result {fpath} via brace-tracking extraction")
+                    logger.info(f"Repaired analysis result {fpath}")
                     return entry
-                except Exception as e:
-                    logger.debug(f"Brace-tracking repair failed for {fpath}: {e}")
-        # Strategy 2: try markdown code fence extraction
-        import re
-
-        fence_match = re.search(r"```(?:json)?\s*\n(.*?)\n\s*```", raw, re.DOTALL)
-        if fence_match:
-            try:
-                data = json.loads(fence_match.group(1).strip())
-                entry = RunAnalysis.model_validate(data)
-                with open(fpath, "w", encoding="utf-8") as f:
-                    f.write(entry.model_dump_json(indent=2))
-                logger.info(f"Repaired analysis result {fpath} via markdown fence extraction")
-                return entry
-            except Exception as e:
-                logger.debug(f"Markdown fence repair failed for {fpath}: {e}")
+            except (ValueError, OSError) as e:  # ValueError covers JSON and pydantic errors
+                logger.debug(f"No analysis at offset {start} of {fpath}: {e}")
+            start = raw.find("{", start + 1)
         logger.warning(f"Failed to repair analysis result {fpath}")
         return None
 

@@ -1,5 +1,6 @@
 """Tests for CandidateStore: lifecycle, analysis, changelog, cleanup."""
 
+import json
 import os
 import tempfile
 import time
@@ -484,3 +485,42 @@ class TestMultiRoot:
         assert stats.root_candidate_ids == []
         assert stats.baseline_avg_scores == []
         assert stats.initial_artifacts_dirs == []
+
+
+_ANALYSIS = {"data_id": "d1", "trajectory_analysis": ["step 2 used {x} as a key"], "actions": []}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Here is the analysis:\n" + json.dumps(_ANALYSIS),
+        "```json\n" + json.dumps(_ANALYSIS, indent=2) + "\n```",
+        "Analysis:\n" + json.dumps(_ANALYSIS, indent=4) + "\nDone.",
+        "Analysis: " + json.dumps(dict(reversed(_ANALYSIS.items()))),
+        "```python\nd = {}\n```\n```json\n" + json.dumps(_ANALYSIS, indent=4) + "\n```",
+        json.dumps(_ANALYSIS).replace("step 2 ", "step 2\n"),
+    ],
+    ids=["prose", "fence", "indent-4", "key-order", "second-fence", "raw-line-break"],
+)
+def test_analysis_file_that_is_not_plain_json_is_repaired(store: LocalCandidateStore, raw: str):
+    candidate_id = store.create_root().candidate_id
+    path = store.analysis_result_path(candidate_id, "d1")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(raw)
+
+    entry = store._read_analysis_dict_from_disk(candidate_id)["d1"]
+
+    assert " ".join(entry.trajectory_analysis[0].split()) == "step 2 used {x} as a key"
+    with open(path, encoding="utf-8") as f:
+        assert json.load(f)["data_id"] == "d1"
+
+
+def test_file_without_an_analysis_is_skipped(store: LocalCandidateStore):
+    candidate_id = store.create_root().candidate_id
+    path = store.analysis_result_path(candidate_id, "d1")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('No result. {"error": "timeout"} {')
+
+    assert store._read_analysis_dict_from_disk(candidate_id) == {}
