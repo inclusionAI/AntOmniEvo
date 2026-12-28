@@ -1,0 +1,31 @@
+tests/test_ctxopt.py
+  s_0d56277824e6e1::t_9437bb734a68f2 86-88
+tests/test_candidate_store.py
+  s_0d56277824e6e1::t_a595f7b2e79f2d 527-551
+antomnievo/store/candidate_store.py
+  s_0d56277824e6e1::t_7985a3638fe1eb 369
+  s_0d56277824e6e1::t_58b1985eb60278 391-399,401
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "8bb64e0ff19cea4289c9941a1b4c0b4b93bb85fa",
+  "prompts": {},
+  "sessions": {
+    "s_0d56277824e6e1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6e3f6de8-767c-4686-8252-85abc4bdaa5d",
+        "model": "glink/GLM-5.4-SPOT:glink_domestic"
+      },
+      "human_author": "jacklv111 <114013826+jacklv111@users.noreply.github.com>"
+    }
+  },
+  "trace_turns": {
+    "t_58b1985eb60278": 12,
+    "t_7985a3638fe1eb": 12,
+    "t_9437bb734a68f2": 12,
+    "t_98b20e43ab2f2f": 12,
+    "t_a595f7b2e79f2d": 12
+  }
+}
