@@ -83,21 +83,9 @@ def test_compact_smoke_empty_split_raises(data_dirs):
         load_ctxopt_dataset(split_file, cases_dir, compact_smoke=True)
 
 
-def test_baseline_artifact_matches_schema(tmp_path):
-    repo_root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
-    policy_path = os.path.join(repo_root, "tasks", "ctxopt-base", "policy.json")
-    policy = json.load(open(policy_path))
-    # Two-key tunable surface; strategy is fixed to compact, and the seed also
-    # declares the frozen keys at their frozen values.
-    assert set(policy.keys()) == {
-        "strategy", "compress_threshold", "compress_instruction",
-        "keep_max_turn", "enable_history_turns",
-    }
-    assert policy["keep_max_turn"] == 1
-    assert policy["enable_history_turns"] is True
-    assert policy["strategy"] == "compact"
-    assert 0 < policy["compress_threshold"] <= 1
-    assert policy["compress_instruction"]
+def test_tunable_schema_exposes_only_tunables():
+    # The baseline policy.json lives under tasks/, which is not tracked, so
+    # only the schema is checked here.
     # The schema exposes only the two tunables; strategy is fixed to compact.
     desc = CTXOPT_TUNABLE_ARTIFACT_SCHEMA.files[0].description
     for key in ("compress_threshold", "compress_instruction"):
@@ -862,8 +850,6 @@ def test_artifact_instruction_violation(tmp_path):
     batch crash plus 10 serial reruns."""
     from antomnievo.system.ctxopt.ctxopt_system import artifact_instruction_violation
 
-    # 基线产物通过
-    assert artifact_instruction_violation("tasks/ctxopt-base") is None
     # 刚好压线: 4096 字节 = 合法
     ok = tmp_path / "ok"; ok.mkdir()
     (ok / "policy.json").write_text(json.dumps(
