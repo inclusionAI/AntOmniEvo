@@ -1,5 +1,13 @@
 import logging
 
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential, wait_random
+
+from antomnievo.common.utils.errors import (
+    MAX_RETRY_ATTEMPTS,
+    AgentEmptyResponseError,
+    AgentOutputBudgetExceededError,
+    classify_claude_error,
+)
 from antomnievo.common.utils.trajectory_parser import parse_stream_json
 from antomnievo.interface.candidate_store import CandidateStore
 from antomnievo.interface.evaluator import Evaluator
@@ -11,11 +19,22 @@ from antomnievo.model.usage_stats import UsageStats
 from antomnievo.proposer.base_proposer import BaseProposer
 from antomnievo.proposer.utils.claude_code_utils import (
     ClaudeCodeConfig,
+    ClaudeCodeError,
     invoke_claude_code,
 )
 from antomnievo.proposer.utils.trajectory_utils import find_degenerate_ending
 
 logger = logging.getLogger(__name__)
+
+
+def _should_retry(exc: BaseException) -> bool:
+    if isinstance(exc, ClaudeCodeError):
+        return exc.retryable
+    if isinstance(exc, AgentOutputBudgetExceededError):
+        return False
+    if isinstance(exc, AgentEmptyResponseError):
+        return True
+    return isinstance(exc, RuntimeError) and classify_claude_error(str(exc)) == "retryable"
 
 
 class ClaudeCodeProposer(BaseProposer):
@@ -39,16 +58,8 @@ class ClaudeCodeProposer(BaseProposer):
         phase then reads these summaries instead of the raw run data, keeping
         its context small and stable regardless of how many runs exist.
 
-    .. warning::
-        This backend is UNFINISHED. Development moved to PiCodingAgentProposer
-        midway; this class works end-to-end in principle (analysis, mutation,
-        and reflection / mara chain are inherited from BaseProposer, which
-        only requires ``invoke_agent``) but never received the pi backend's
-        hardening (see the TODO at ``invoke_agent``): no retry on transient
-        gateway errors (429/5xx), no agent-error classification, degenerate
-        sessions fail the phase instead of retrying in-slot. Note the
-        reflection path in particular has never been exercised with this
-        backend — treat it as unverified here.
+    Retries run in the same working directory. An earlier attempt's edits
+    may still be present when the CLI is invoked again.
     """
 
     def __init__(
@@ -70,6 +81,8 @@ class ClaudeCodeProposer(BaseProposer):
         config_dir: str | None = None,
         skip_perfect_score_runs: bool = False,
         last_n_analysis: int | None = None,
+        perfect_score_threshold: float = 1.0,
+        max_analyses_per_cycle: int | None = None,
     ):
         """
         Args:
@@ -99,9 +112,9 @@ class ClaudeCodeProposer(BaseProposer):
                 compact earlier. See https://code.claude.com/docs/en/env-vars
             config_dir: Directory for Claude Code configuration (CLAUDE_CONFIG_DIR).
                 See https://code.claude.com/docs/en/env-vars
-            skip_perfect_score_runs: If True, always skip runs with score >= 1.0
-                from analysis, regardless of total run count. Prevents the analysis
-                agent from proposing unnecessary changes to already-perfect cases.
+            skip_perfect_score_runs: Skip runs that meet the perfect score threshold.
+            perfect_score_threshold: Minimum score considered perfect.
+            max_analyses_per_cycle: Analysis cap per cycle. None uses concurrency, 0 disables the cap.
         """
         super().__init__(
             tunable_artifact_schema=tunable_artifact_schema,
@@ -112,6 +125,8 @@ class ClaudeCodeProposer(BaseProposer):
             concurrency=concurrency,
             skip_perfect_score_runs=skip_perfect_score_runs,
             last_n_analysis=last_n_analysis,
+            perfect_score_threshold=perfect_score_threshold,
+            max_analyses_per_cycle=max_analyses_per_cycle,
         )
         self._config = ClaudeCodeConfig(
             claude_code_path=claude_code_path,
@@ -124,34 +139,32 @@ class ClaudeCodeProposer(BaseProposer):
             autocompact_pct=autocompact_pct,
             config_dir=config_dir,
         )
-        logger.warning(
-            "ClaudeCodeProposer is unfinished: development moved to "
-            "PiCodingAgentProposer midway, and this backend never received "
-            "pi's retry/error-classification hardening (see class docstring). "
-            "Prefer PiCodingAgentProposer."
-        )
 
     async def invoke_agent(self, prompt: str, cwd: str) -> tuple[Trajectory, UsageStats]:
-        """Invoke Claude Code CLI and return parsed trajectory and stats."""
-        # TODO(claude-backend): unfinished backend — development moved to
-        # PiCodingAgentProposer midway. Port pi's hardening here (or better,
-        # into BaseProposer so both backends share it):
-        #   1. tenacity retry on transient gateway errors (429/5xx), holding
-        #      the semaphore across backoff like _invoke_pi_once does;
-        #   2. classify_agent_error over trajectory.errors so transients join
-        #      the retry path and fatals surface immediately;
-        #   3. raise AgentEmptyResponseError on a degenerate ending instead of
-        #      appending to trajectory.errors, so it retries in-slot.
-        # Remove the __init__ warning once this lands.
+        """Hold one concurrency slot across backoff and return the final attempt's usage."""
         async with self._sem:
-            trajectory, stats = await invoke_claude_code(prompt, cwd, self._config, parse_fn=parse_stream_json)
-        # Under gateway overload the model can return empty assistant messages;
-        # the CLI retries internally and exits 0, so the result event still
-        # reads "success" and nothing lands in trajectory.errors. Detect that by
-        # span shape — same rule the pi backend applies — so a half-finished
-        # session is not rolled out as a candidate.
-        if not trajectory.errors:
-            degenerate = find_degenerate_ending(trajectory)
-            if degenerate:
-                trajectory.errors.append(f"Claude Code trajectory degenerate: {degenerate}")
+            return await self._invoke_claude_once(prompt, cwd)
+
+    @retry(
+        stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
+        wait=wait_exponential(multiplier=2, min=2, max=60) + wait_random(0, 1),
+        retry=retry_if_exception(_should_retry),
+        reraise=True,
+        before_sleep=lambda state: logger.warning(
+            "Claude Code transient failure (attempt %d/%d), retrying in %.1fs",
+            state.attempt_number,
+            MAX_RETRY_ATTEMPTS,
+            state.next_action.sleep,
+        ),
+    )
+    async def _invoke_claude_once(self, prompt: str, cwd: str) -> tuple[Trajectory, UsageStats]:
+        trajectory, stats = await invoke_claude_code(prompt, cwd, self._config, parse_fn=parse_stream_json)
+        if trajectory.errors:
+            verdicts = trajectory.metadata.get("claude_error_classifications")
+            if verdicts is None:
+                verdicts = [classify_claude_error(error) for error in trajectory.errors]
+            if len(verdicts) == len(trajectory.errors) and all(v == "retryable" for v in verdicts):
+                raise ClaudeCodeError(trajectory.errors[0], retryable=True)
+        elif degenerate := find_degenerate_ending(trajectory):
+            raise AgentEmptyResponseError(f"Claude Code trajectory degenerate: {degenerate}")
         return trajectory, stats

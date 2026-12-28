@@ -16,6 +16,7 @@ aborts the whole propose phase.
 
 import asyncio
 import logging
+import re
 
 from tenacity import retry_if_exception
 
@@ -87,6 +88,38 @@ def classify_agent_error(text: str) -> str:
     if any(m in low for m in _RETRYABLE_MARKERS):
         return "retryable"
     return "unknown"
+
+
+# A Claude diagnostic can contain file names, request IDs and token counts.
+# Match status-shaped numbers and whole phrases, leaving Pi's matcher unchanged.
+_CLAUDE_STATUS = re.compile(
+    r"(?:^|\b(?:http(?:/\d(?:\.\d)?)?|status(?:[_ ]code)?|error(?:[_ ]code)?)\s*[:=]?\s*)([45]\d{2})\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CLAUDE_TRANSIENT = re.compile(
+    r"\b(?:rate[ _-]?limit(?:s|ed|ing)?|"
+    + "|".join(re.escape(m) for m in _RETRYABLE_MARKERS if not m.isdigit() and not m.startswith("rate"))
+    + r")(?:_(?:error|exceeded))?\b",
+    re.IGNORECASE,
+)
+
+
+def classify_claude_error(text: str, *, api_status: int | None = None) -> str:
+    """Classify CLI diagnostics before they are truncated for display."""
+    statuses = {int(code) for code in _CLAUDE_STATUS.findall(text.strip())}
+    if api_status is not None:
+        statuses.add(api_status)
+    low = text.lower()
+    # An authentication service can itself return 429. An explicit denial still wins.
+    if statuses & {401, 403} or re.search(r"\bauthentication[ _-](?:error|failed|failure)\b", low):
+        return "fatal"
+    if any(m in low for m in _FATAL_MARKERS if not m.isdigit() and m != "authentication"):
+        return "fatal"
+    if statuses:
+        return "retryable" if all(code == 429 or code >= 500 for code in statuses) else "unknown"
+    if "authentication" in low:
+        return "fatal"
+    return "retryable" if _CLAUDE_TRANSIENT.search(text) else "unknown"
 
 
 def is_retryable_agent_error(exc: BaseException) -> bool:
