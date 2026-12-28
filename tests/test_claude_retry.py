@@ -44,6 +44,9 @@ def calls(monkeypatch):
     "first",
     [
         (1, b"", b"HTTP 429 Too Many Requests"),
+        (1, b"", b"HTTP 503\n" * 512 + b"HTTP 429"),
+        (1, b"", b"Warning: optional cache had 500 entries\r\nHTTP 429"),
+        (1, b"", b"HTTP 429\n(node:429) [DEP0040] DeprecationWarning: deprecated module"),
         (1, b"429 too many requests\n", b""),
         (1, _output(subtype="error_during_execution"), b"Deprecation warning\nHTTP 429"),
         (1, b"", b'{"error":{"type":"rate_limit_error","message":"Too many requests"}}'),
@@ -98,12 +101,44 @@ async def test_preserves_non_transient_trajectory(proposer, calls, failure, tmp_
         (_output(result="done", usage={"input_tokens": 429}), b"invalid config"),
         (_output(is_error=True, result="HTTP 429"), b"HTTP 401 invalid API key"),
         (_output(is_error=True, result="HTTP 403"), b"HTTP 429"),
+        (b"", b"HTTP 429\nModuleNotFoundError: local plugin missing"),
+        (b"", b"ModuleNotFoundError: local plugin missing\nHTTP 429"),
+        (b"", b"HTTP 429\rModuleNotFoundError: local plugin missing"),
+        (b"", b"Warning: HTTP 400 Bad Request\nHTTP 429"),
+        (b"", b"Warning: ModuleNotFoundError: missing plugin\nHTTP 429"),
+        (b"Warning: deprecated option", b"HTTP 429"),
+        (b"", b'HTTP 429\n{"error":"HTTP 401"}'),
+        (b"", b'HTTP 429\n{"type":"error","error":"ModuleNotFoundError: missing plugin"}'),
+        (b"", b'HTTP 429\n{"message":"HTTP 401"}'),
+        (b"", b'HTTP 429\n{"level":"error","message":"ModuleNotFoundError: missing plugin"}'),
     ],
 )
 @pytest.mark.asyncio
 async def test_nonzero_exit_requires_only_transient_errors(proposer, calls, tmp_path, out, err):
     calls.append((1, out, err))
     with pytest.raises(RuntimeError, match=err.decode()):
+        await proposer.invoke_agent("prompt", str(tmp_path))
+    asyncio.sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fatal_stderr_before_diagnostic_tail_blocks_retry(proposer, calls, tmp_path, caplog):
+    # The entire 4 KiB tail is retryable. Only the first line rules out a retry.
+    tail = b"HTTP 503\n" * 512 + b"HTTP 429"
+    calls.extend([(1, b"", b"HTTP 401 unauthorized\n" + tail), (0, SUCCESS, b"")])
+    with pytest.raises(RuntimeError, match="HTTP 429") as exc:
+        await proposer.invoke_agent("prompt", str(tmp_path))
+    assert len(calls) == 1
+    asyncio.sleep.assert_not_awaited()
+    assert "HTTP 401" not in str(exc.value)
+    assert "HTTP 401" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_oversized_stderr_line_cannot_trigger_a_retry(proposer, calls, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_MAX_STDERR_LINE_BYTES", 32)
+    calls.append((1, b"", b"HTTP 429 " + b"x" * 64))
+    with pytest.raises(RuntimeError, match="HTTP 429"):
         await proposer.invoke_agent("prompt", str(tmp_path))
     asyncio.sleep.assert_not_awaited()
 

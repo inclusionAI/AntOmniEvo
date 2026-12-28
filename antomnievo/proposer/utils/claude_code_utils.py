@@ -13,10 +13,14 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from itertools import chain
 from typing import BinaryIO, TypeVar, overload
 
-from antomnievo.common.utils.errors import AgentOutputBudgetExceededError, AgentTimeoutError, classify_claude_error
+from antomnievo.common.utils.errors import (
+    AgentOutputBudgetExceededError,
+    AgentTimeoutError,
+    classify_claude_error,
+    is_claude_warning,
+)
 from antomnievo.common.utils.subprocess_utils import communicate_with_timeout
 from antomnievo.common.utils.trajectory_parser import claude_result_errors
 
@@ -24,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 _MAX_STDOUT_BYTES = 64 * 1024 * 1024
+_MAX_STDERR_LINE_BYTES = 64 * 1024
 
 
 class ClaudeCodeError(RuntimeError):
@@ -34,32 +39,60 @@ class ClaudeCodeError(RuntimeError):
         self.retryable = retryable
 
 
-def _exit_is_retryable(stderr: str, stdout: Iterable[str]) -> bool:
-    """Use complete result records, not the clipped stdout tail shown in diagnostics."""
+def _exit_verdicts(line: str, *, stderr: bool) -> Iterator[str]:
+    line = line.strip()
+    if not line:
+        return
+    if not line.startswith("{"):
+        verdict = classify_claude_error(line)
+        if stderr and verdict == "unknown" and is_claude_warning(line):
+            return
+        yield verdict
+        return
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        if stderr:
+            yield "unknown"
+        return
+    if event.get("type") == "result":
+        # On a nonzero exit, stderr may be the only detail for a generic CLI failure.
+        if event.get("subtype") == "error_during_execution" and not any(
+            event.get(key) for key in ("result", "errors", "api_error_status")
+        ):
+            return
+        for _, verdict in claude_result_errors(event):
+            yield verdict
+    elif event.get("type") in (None, "error") or (stderr and event.get("level") == "error"):
+        error = event.get("error")
+        if isinstance(error, dict):
+            yield classify_claude_error(f"{error.get('type', '')} {error.get('message', '')}")
+        elif stderr:
+            for field in ("error", "message"):
+                if field in event:
+                    value = event[field]
+                    yield classify_claude_error(value) if isinstance(value, str) else "unknown"
+            if not ("error" in event or "message" in event) and "error" in (event.get("type"), event.get("level")):
+                yield "unknown"
+
+
+def _exit_is_retryable(stderr: BinaryIO, stdout: Iterable[str]) -> bool:
+    """Use the whole stderr snapshot for retry decisions and only the tail for display."""
     verdicts: set[str] = set()
-    # A plain stderr diagnostic can span several lines, e.g. a warning followed by a status.
-    diagnostics = stderr.splitlines() if stderr.lstrip().startswith("{") else [stderr]
-    for line in chain(diagnostics, stdout):
-        line = line.strip()
-        if not line:
-            continue
-        if not line.startswith("{"):
-            verdicts.add(classify_claude_error(line))
-            continue
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if event.get("type") == "result":
-            # On a nonzero exit, stderr may be the only detail for a generic CLI failure.
-            if event.get("subtype") == "error_during_execution" and not any(
-                event.get(key) for key in ("result", "errors", "api_error_status")
-            ):
-                continue
-            verdicts.update(verdict for _, verdict in claude_result_errors(event))
-        elif isinstance(event.get("error"), dict) and event.get("type") in (None, "error"):
-            error = event["error"]
-            verdicts.add(classify_claude_error(f"{error.get('type', '')} {error.get('message', '')}"))
+    remaining = stderr.seek(0, os.SEEK_END)
+    stderr.seek(0)
+    while remaining:
+        raw = stderr.readline(min(remaining, _MAX_STDERR_LINE_BYTES + 1))
+        if not raw or len(raw) > _MAX_STDERR_LINE_BYTES:
+            # A partial diagnostic cannot establish that a retry is safe.
+            return False
+        remaining -= len(raw)
+        for line in raw.decode(errors="replace").splitlines():
+            verdicts.update(_exit_verdicts(line, stderr=True))
+        if verdicts - {"retryable"}:
+            return False
+    for line in stdout:
+        verdicts.update(_exit_verdicts(line, stderr=False))
     return verdicts == {"retryable"}
 
 
@@ -212,7 +245,7 @@ async def invoke_claude_code(
             raise ClaudeCodeError(
                 f"Claude Code exited with code {process.returncode}: "
                 f"stderr={stderr_msg or '(no stderr output)'}, stdout={stdout_msg or '(no stdout output)'}",
-                retryable=_exit_is_retryable(stderr_msg, _lines(stdout, size)),
+                retryable=_exit_is_retryable(stderr, _lines(stdout, size)),
             )
 
         stdout.seek(0)

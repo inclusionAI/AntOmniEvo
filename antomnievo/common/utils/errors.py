@@ -102,6 +102,16 @@ _CLAUDE_TRANSIENT = re.compile(
     + r")(?:_(?:error|exceeded))?\b",
     re.IGNORECASE,
 )
+_CLAUDE_WARNING = re.compile(r"^(?:\(node:\d+\)\s+(?:\[DEP\d+\]\s+)?)?(?:warning|deprecation ?warning)(?::|$)", re.I)
+
+
+def is_claude_warning(text: str) -> bool:
+    """Ignore warning noise on stderr only when it carries no status or named exception."""
+    return bool(
+        _CLAUDE_WARNING.match(text)
+        and not _CLAUDE_STATUS.search(text)
+        and not re.search(r"\b\w*(?:error|exception)\b", text, re.I)
+    )
 
 
 def classify_claude_error(text: str, *, api_status: int | None = None) -> str:
