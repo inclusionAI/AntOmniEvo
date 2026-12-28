@@ -524,3 +524,28 @@ def test_file_without_an_analysis_is_skipped(store: LocalCandidateStore):
         f.write('No result. {"error": "timeout"} {')
 
     assert store._read_analysis_dict_from_disk(candidate_id) == {}
+
+
+def test_repaired_analysis_survives_a_failed_rewrite(store: LocalCandidateStore, monkeypatch, caplog):
+    candidate_id = store.create_root().candidate_id
+    path = store.analysis_result_path(candidate_id, "d1")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    raw = "Here is the analysis:\n" + json.dumps(_ANALYSIS)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(raw)
+
+    real_open = open
+
+    def refuse_writes(file, mode="r", *args, **kwargs):
+        if "w" in mode:
+            raise PermissionError("read-only file system")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr("antomnievo.store.candidate_store.open", refuse_writes, raising=False)
+        entry = store._read_analysis_dict_from_disk(candidate_id)["d1"]
+
+    assert entry.trajectory_analysis == _ANALYSIS["trajectory_analysis"]
+    with open(path, encoding="utf-8") as f:
+        assert f.read() == raw  # the original file is left as it was
+    assert "could not rewrite" in caplog.text

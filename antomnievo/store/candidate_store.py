@@ -366,7 +366,7 @@ class LocalCandidateStore(CandidateStore):
                 entry = RunAnalysis.model_validate(data)
                 result[entry.data_id] = entry
             except json.JSONDecodeError:
-                # json.load failed — try brace-tracking extraction as fallback
+                # json.load failed — look for a RunAnalysis object inside the text
                 entry = self._try_repair_analysis_json(raw, fpath)
                 if entry:
                     result[entry.data_id] = entry
@@ -388,12 +388,17 @@ class LocalCandidateStore(CandidateStore):
                 data, _ = decoder.raw_decode(raw, start)
                 if "data_id" in data:
                     entry = RunAnalysis.model_validate(data)
-                    # Overwrite the file with valid JSON for future reads
-                    with open(fpath, "w", encoding="utf-8") as f:
-                        f.write(entry.model_dump_json(indent=2))
-                    logger.info(f"Repaired analysis result {fpath}")
+                    # Overwrite the file with valid JSON for future reads. A failed
+                    # write must not discard the analysis we already recovered.
+                    try:
+                        with open(fpath, "w", encoding="utf-8") as f:
+                            f.write(entry.model_dump_json(indent=2))
+                    except OSError as e:
+                        logger.warning(f"Repaired analysis result {fpath} but could not rewrite it: {e}")
+                    else:
+                        logger.info(f"Repaired analysis result {fpath}")
                     return entry
-            except (ValueError, OSError) as e:  # ValueError covers JSON and pydantic errors
+            except ValueError as e:  # covers JSON decode errors and pydantic ValidationError
                 logger.debug(f"No analysis at offset {start} of {fpath}: {e}")
             start = raw.find("{", start + 1)
         logger.warning(f"Failed to repair analysis result {fpath}")
