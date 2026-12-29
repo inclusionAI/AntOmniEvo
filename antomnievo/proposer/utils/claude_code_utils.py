@@ -6,6 +6,7 @@ Provides:
 """
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -14,13 +15,85 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO, TypeVar, overload
 
-from antomnievo.common.utils.errors import AgentOutputBudgetExceededError, AgentTimeoutError
+from antomnievo.common.utils.errors import (
+    AgentOutputBudgetExceededError,
+    AgentTimeoutError,
+    classify_claude_error,
+    is_claude_warning,
+)
 from antomnievo.common.utils.subprocess_utils import communicate_with_timeout
+from antomnievo.common.utils.trajectory_parser import claude_result_errors
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 _MAX_STDOUT_BYTES = 64 * 1024 * 1024
+_MAX_STDERR_LINE_BYTES = 64 * 1024
+
+
+class ClaudeCodeError(RuntimeError):
+    """Separate the retry decision from diagnostic text, which can include arbitrary CLI output."""
+
+    def __init__(self, message: str, *, retryable: bool):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _exit_verdicts(line: str, *, stderr: bool) -> Iterator[str]:
+    line = line.strip()
+    if not line:
+        return
+    if not line.startswith("{"):
+        verdict = classify_claude_error(line)
+        if stderr and verdict == "unknown" and is_claude_warning(line):
+            return
+        yield verdict
+        return
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        if stderr:
+            yield "unknown"
+        return
+    if event.get("type") == "result":
+        # On a nonzero exit, stderr may be the only detail for a generic CLI failure.
+        if event.get("subtype") == "error_during_execution" and not any(
+            event.get(key) for key in ("result", "errors", "api_error_status")
+        ):
+            return
+        for _, verdict in claude_result_errors(event):
+            yield verdict
+    elif event.get("type") in (None, "error") or (stderr and event.get("level") == "error"):
+        error = event.get("error")
+        if isinstance(error, dict):
+            yield classify_claude_error(f"{error.get('type', '')} {error.get('message', '')}")
+        elif stderr:
+            for field in ("error", "message"):
+                if field in event:
+                    value = event[field]
+                    yield classify_claude_error(value) if isinstance(value, str) else "unknown"
+            if not ("error" in event or "message" in event) and "error" in (event.get("type"), event.get("level")):
+                yield "unknown"
+
+
+def _exit_is_retryable(stderr: BinaryIO, stdout: Iterable[str]) -> bool:
+    """Use the whole stderr snapshot for retry decisions and only the tail for display."""
+    verdicts: set[str] = set()
+    remaining = stderr.seek(0, os.SEEK_END)
+    stderr.seek(0)
+    while remaining:
+        raw = stderr.readline(min(remaining, _MAX_STDERR_LINE_BYTES + 1))
+        if not raw or len(raw) > _MAX_STDERR_LINE_BYTES:
+            # A partial diagnostic cannot establish that a retry is safe.
+            return False
+        remaining -= len(raw)
+        for line in raw.decode(errors="replace").splitlines():
+            verdicts.update(_exit_verdicts(line, stderr=True))
+        if verdicts - {"retryable"}:
+            return False
+    for line in stdout:
+        verdicts.update(_exit_verdicts(line, stderr=False))
+    return verdicts == {"retryable"}
 
 
 @dataclass
@@ -94,7 +167,7 @@ async def invoke_claude_code(
         The parser result, or raw stdout when no parser is supplied.
 
     Raises:
-        AgentOutputBudgetExceededError: A successful run exceeded the stdout budget.
+        AgentOutputBudgetExceededError: The run exceeded the stdout budget.
         RuntimeError: If Claude Code exits with a non-zero return code.
         AgentTimeoutError: If Claude Code exceeds ``config.timeout``; the
             process and its children are killed before raising.
@@ -160,19 +233,21 @@ async def invoke_claude_code(
             _log_timeout_tail(stdout, "stdout", 4000)
             _log_timeout_tail(stderr, "stderr", 1000)
             raise
-        if process.returncode != 0:
-            stderr_msg = _tail(stderr, 4 * 1024) or "(no stderr output)"
-            stdout_msg = _tail(stdout, 16 * 1024) or "(no stdout output)"
-            logger.error("Claude Code stdout: %s", stdout_msg)
-            logger.error("Claude Code stderr: %s", stderr_msg)
-            raise RuntimeError(
-                f"Claude Code exited with code {process.returncode}: stderr={stderr_msg}, stdout={stdout_msg}"
-            )
-
         size = os.fstat(stdout.fileno()).st_size
         if size > _MAX_STDOUT_BYTES:
-            # The retry classifier matches substrings like "429" even in byte counts.
             raise AgentOutputBudgetExceededError("Claude Code stdout exceeded the output budget")
+        if process.returncode != 0:
+            stderr_msg = _tail(stderr, 4 * 1024)
+            stdout_msg = _tail(stdout, 16 * 1024)
+            logger.error("Claude Code stdout: %s", stdout_msg)
+            logger.error("Claude Code stderr: %s", stderr_msg)
+            stdout.seek(0)
+            raise ClaudeCodeError(
+                f"Claude Code exited with code {process.returncode}: "
+                f"stderr={stderr_msg or '(no stderr output)'}, stdout={stdout_msg or '(no stdout output)'}",
+                retryable=_exit_is_retryable(stderr, _lines(stdout, size)),
+            )
+
         stdout.seek(0)
         if parse_fn is not None:
             return parse_fn(_lines(stdout, size))
