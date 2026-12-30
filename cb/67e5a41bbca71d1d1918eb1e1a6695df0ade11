@@ -1,0 +1,53 @@
+antomnievo/evolution_algorithm/map_elites.py
+  s_0d56277824e6e1::t_95c9ac9b99ca96 146-148
+  s_0d56277824e6e1::t_a1f464bb16c233 143-145
+  s_0d56277824e6e1::t_055e5661fc9253 115
+  s_0d56277824e6e1::t_e39197923363e2 166
+  s_0d56277824e6e1::t_ccbb29835d2527 742-748
+antomnievo/example/appworld/appworld_map_elites.py
+  s_0d56277824e6e1::t_f23ae34ff8515c 171-173
+tests/test_map_elites_selection.py
+  s_0d56277824e6e1::t_a817e1e4112471 463-465
+  s_0d56277824e6e1::t_b098a1efd6eed8 478-480,485
+  s_0d56277824e6e1::t_14ba59ef103fb5 492-493,495
+  s_0d56277824e6e1::t_d0154f52059d3e 481-484,486-491,494,496-506
+antomnievo/example/ctxopt/ctxopt_map_elites.py
+  s_0d56277824e6e1::t_e2058d3ace8bce 166-168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "cb67e5a41bbca71d1d1918eb1e1a6695df0ade11",
+  "prompts": {},
+  "sessions": {
+    "s_0d56277824e6e1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6e3f6de8-767c-4686-8252-85abc4bdaa5d",
+        "model": "glink/GLM-5.4-SPOT:glink_domestic"
+      },
+      "human_author": "jacklv111 <114013826+jacklv111@users.noreply.github.com>"
+    }
+  },
+  "trace_turns": {
+    "t_055e5661fc9253": 65,
+    "t_099b055916c912": 62,
+    "t_0a5f07f93c2215": 60,
+    "t_14ba59ef103fb5": 64,
+    "t_25893af9172e30": 60,
+    "t_72319cebb70fb9": 60,
+    "t_95c9ac9b99ca96": 65,
+    "t_a1f464bb16c233": 64,
+    "t_a817e1e4112471": 65,
+    "t_b098a1efd6eed8": 65,
+    "t_ccbb29835d2527": 64,
+    "t_d0154f52059d3e": 64,
+    "t_e2058d3ace8bce": 65,
+    "t_e2bb0bf41163d4": 64,
+    "t_e39197923363e2": 64,
+    "t_e96aa16987314f": 64,
+    "t_ede9ca15382b21": 64,
+    "t_f23ae34ff8515c": 65,
+    "t_fb2b06fa694e26": 60
+  }
+}
