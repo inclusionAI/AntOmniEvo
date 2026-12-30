@@ -213,7 +213,7 @@ final_score = max(0, accuracy * (1 - penalty(latency)))
         """Per-task latency: trajectory span bounds, then an explicit metric."""
         latency = trajectory_duration(system_result.trajectory)
         if latency is None:
-            latency = system_result.metrics.get("system.latency")
+            latency = system_result.metrics.get("system.latency", system_result.metrics.get("latency"))
         return None if latency is None else max(0.0, float(latency))
 
     def _penalized_score(

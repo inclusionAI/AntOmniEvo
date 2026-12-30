@@ -128,6 +128,20 @@ def test_evaluate_batch_rescores_with_latency(monkeypatch):
     assert "penalty=0.000" in results[1].reason
 
 
+@pytest.mark.parametrize("key", ["latency", "system.latency"])
+def test_metric_latency_is_used_only_without_span_bounds(key):
+    evaluator = _evaluator(latency_budget_seconds=100.0, penalty_tiers=_TIERS)
+    result = _result("t1", None)
+    result.metrics[key] = 150.0
+
+    latency = evaluator._task_latency(result)
+    assert evaluator._penalized_score(1.0, latency)[0] == pytest.approx(0.95)
+
+    timed = _result("t2", 30.0)
+    timed.metrics[key] = 150.0
+    assert evaluator._task_latency(timed) == 30.0
+
+
 def test_missing_latency_has_no_penalty(monkeypatch):
     async def fake_base_evaluate(self, data_list, system_results, **kwargs):
         return [
