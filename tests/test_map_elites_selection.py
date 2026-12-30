@@ -460,7 +460,9 @@ def test_quality_gate_retires_zero_measurements_before_pareto(tmp_path):
         FeatureSpec(name="eval.cost_yuan", bins=3, scale="linear", higher_is_better=False),
         FeatureSpec(name="eval.accuracy", bins=3, scale="linear"),
     ]
-    algorithm = MapElitesEvolutionAlgorithm(store, features=features, seed=1)
+    algorithm = MapElitesEvolutionAlgorithm(
+        store, features=features, zero_is_broken=("eval.cost_yuan", "eval.accuracy"), seed=1
+    )
 
     eliminated = algorithm.eliminate()
 
@@ -471,6 +473,35 @@ def test_quality_gate_retires_zero_measurements_before_pareto(tmp_path):
     assert "quality gate (zero measurement)" in reasons[zero_acc]
     assert store.get_meta(healthy).state == "pending"
     assert store.get_meta(phantom).state == "unavailable"
+
+
+def test_quality_gate_is_off_unless_configured(tmp_path):
+    """An all-wrong validation run scores a real accuracy of zero. With no
+    metric configured it is a poor candidate, not a broken measurement."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    wrong = _make_cost_candidate(store, 0.4, 3.0)
+    store.update_summary_metrics(wrong, {"eval.accuracy": 0.0})
+    features = _features() + [FeatureSpec(name="eval.accuracy", bins=3, scale="linear")]
+    algorithm = MapElitesEvolutionAlgorithm(store, features=features, seed=1)
+
+    assert algorithm.eliminate() == []
+    assert store.get_meta(wrong).state == "pending"
+
+
+def test_quality_gate_uses_the_configured_metrics(tmp_path):
+    """Only the metrics named for this task are treated as broken at zero.
+    The global best is never retired, so it is the candidate with real tokens."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    no_tokens = _make_candidate(store, 0.5, 0.0)
+    zero_acc = _make_cost_candidate(store, 0.7, 3.0)
+    store.update_summary_metrics(zero_acc, {"eval.accuracy": 0.0})
+    features = _features() + [FeatureSpec(name="eval.accuracy", bins=3, scale="linear")]
+    algorithm = MapElitesEvolutionAlgorithm(
+        store, features=features, zero_is_broken=("system.tokens",), seed=1
+    )
+
+    assert algorithm.eliminate() == [(no_tokens, "quality gate (zero measurement)")]
+    assert store.get_meta(zero_acc).state == "pending"
 
 
 # ── hard-constraint ordering, reflection gate, and feasible-first fallback ─

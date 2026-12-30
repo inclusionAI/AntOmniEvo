@@ -53,7 +53,6 @@ NAMING MAP — the similar-looking methods answer different questions:
     _archive                         cell key -> top-k elite candidate ids
     _violates_constraints            does a metric map break a hard budget?
     _is_feasible                     does a candidate satisfy hard constraints?
-    _filter_constraints              drop budget-breaking candidates from a pool
 
 Selection mixes three modes, all over archive elites:
 
@@ -113,6 +112,7 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         exploitation_ratio: float = 0.6,
         constraints: dict[str, tuple[str, float]] | None = None,
         pareto_filter_elites: bool = True,
+        zero_is_broken: tuple[str, ...] = (),
         seed: int | None = None,
     ):
         """
@@ -140,6 +140,12 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
                 such as "high latency + low score" that MAP-Elites would
                 otherwise keep. Set False for pure per-cell elitism.
             seed: Optional RNG seed for deterministic selection in tests.
+            zero_is_broken: Feature metrics whose exact zero marks a broken
+                measurement (a rollout that never produced anything) rather
+                than real performance; such candidates never enter Pareto
+                filtering, binning or selection. Empty by default, so every
+                measured candidate competes; name the metrics your task
+                reports when zero cannot be a real result for them.
         """
         super().__init__(candidate_store)
         self._feature_specs = list(features) if features else default_feature_specs()
@@ -157,6 +163,7 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         self.exploitation_ratio = exploitation_ratio
         self.constraints = dict(constraints or {})
         self.pareto_filter_elites = pareto_filter_elites
+        self.zero_is_broken = tuple(zero_is_broken)
         self._rng = random.Random(seed)
         # Adaptive feature bounds: expand on new extremes, shrink toward the
         # live population on every call (see module docstring).
@@ -732,36 +739,18 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             kept.add(cid)
         return kept or set(elite_ids)
 
-    @staticmethod
-    def _fails_quality_gate(row: dict[str, float]) -> bool:
-        """True when the measurement is broken, not real: a graded rollout
-        can never cost ¥0 or end with zero accuracy across a full set —
-        either means the rollout never produced anything (infra wipeout),
-        so the numbers are placeholders, not performance."""
-        return (
-            row.get("eval.cost_yuan", None) == 0.0
-            or row.get("eval.accuracy", None) == 0.0
-        )
+    def _fails_quality_gate(self, row: dict[str, float]) -> bool:
+        """True when a metric in ``zero_is_broken`` measures exactly zero.
+
+        ``row`` holds only the configured feature dimensions, so the gate
+        applies to the listed metrics among them.
+        """
+        return any(row.get(name) == 0.0 for name in self.zero_is_broken)
 
     def _is_feasible(self, meta: CandidateMeta) -> bool:
         """True when a candidate's validated metrics satisfy all hard constraints."""
         summary = self.candidate_store.get_summary(meta.candidate_id)
         return summary is None or not self._violates_constraints(summary.metrics)
-
-    def _filter_constraints(self, metas: list[CandidateMeta]) -> list[CandidateMeta]:
-        """Drop candidates whose VALIDATED metrics break a hard budget.
-
-        Candidates with no recorded metric for a constrained key are kept
-        (legacy workspaces predate the metrics channel); they are filtered
-        again by ``eliminate`` once their metrics exist.
-        """
-        kept: list[CandidateMeta] = []
-        for meta in metas:
-            if not self._is_feasible(meta):
-                logger.info("MAP-Elites skips %s: violates constraints", meta.candidate_id)
-                continue
-            kept.append(meta)
-        return kept
 
     def _violates_constraints(self, metrics: dict[str, float]) -> bool:
         """Does this metric map break any configured hard budget?

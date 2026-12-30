@@ -168,6 +168,9 @@ async def main():
         max_candidate_num=6,
         elite_per_cell=2,
         pareto_filter_elites=True,
+        # A full validation set cannot score an accuracy of zero unless the
+        # rollouts never produced results; treat that as a broken measurement.
+        zero_is_broken=("eval.accuracy",),
         # constraints={"system.latency": ("<=", 600.0)},  # seconds per task
         seed=42,
     )

@@ -163,6 +163,9 @@ async def main():
         max_candidate_num=6,
         elite_per_cell=2,
         pareto_filter_elites=True,
+        # A graded rollout always costs something and answers part of the set:
+        # a zero on either is a rollout that never ran, not a real result.
+        zero_is_broken=("eval.cost_yuan", "eval.accuracy"),
         seed=42,
     )
 
