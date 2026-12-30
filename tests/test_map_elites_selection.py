@@ -1,10 +1,13 @@
 """MAP-Elites selection / elimination / constraint-gate behavior."""
 
+from datetime import datetime
+
 from antomnievo.evolution_algorithm.features import FeatureSpec, default_feature_specs
 from antomnievo.evolution_algorithm.map_elites import MapElitesEvolutionAlgorithm
 from antomnievo.model.antomnievo_data import CandidateAcceptanceContext, CandidateDecision
 from antomnievo.model.evaluation_result import EvaluationResult
 from antomnievo.store.candidate_store import LocalCandidateStore
+
 
 def _features() -> list[FeatureSpec]:
     """Fixed ranges keep cell coordinates deterministic in tests."""
@@ -661,3 +664,321 @@ def test_all_infeasible_elimination_reports_niche_reason_not_constraint_reason(t
     assert eliminated[0][0] == loser
     assert eliminated[0][1].startswith("non-elite in cell")
     assert store.get_meta(winner).state == "pending"
+
+
+# ── archive capacity trimming (max_candidate_num) ───────────────────────
+
+
+def test_capacity_trim_drops_cell_runners_up_before_cell_champions(tmp_path):
+    """When archive elites exceed max_candidate_num, within-cell runners-up
+    are trimmed before any cell champion so occupied niches stay covered."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    # 5 Pareto non-dominated elites across 3 (accuracy, latency) cells:
+    # cell 2-2 (high accuracy, slow): champion + runner-up
+    c_hi_1 = _make_accuracy_candidate(store, score=0.95, accuracy=0.95, latency=80.0)
+    c_hi_2 = _make_accuracy_candidate(store, score=0.92, accuracy=0.88, latency=65.0)
+    # cell 1-1 (mid accuracy, mid latency): champion + runner-up
+    c_mid_1 = _make_accuracy_candidate(store, score=0.85, accuracy=0.60, latency=55.0)
+    c_mid_2 = _make_accuracy_candidate(store, score=0.82, accuracy=0.50, latency=40.0)
+    # cell 0-0 (low accuracy, fast): sole champion with the lowest overall score
+    c_lo_1 = _make_accuracy_candidate(store, score=0.70, accuracy=0.25, latency=10.0)
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=3,
+        elite_per_cell=2,
+        pareto_filter_elites=True,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+    reasons = dict(eliminated)
+
+    assert set(reasons) == {c_hi_2, c_mid_2}
+    for cid in (c_hi_2, c_mid_2):
+        assert reasons[cid].startswith("capacity trim (max_candidate_num=3")
+        assert store.get_meta(cid).state == "unavailable"
+    # All 3 niches survive even though c_lo_1 has a lower score than both trimmed runners-up.
+    for cid in (c_hi_1, c_mid_1, c_lo_1):
+        assert store.get_meta(cid).state == "pending"
+    assert set(algorithm.select(num=3)) == {c_hi_1, c_mid_1, c_lo_1}
+
+
+def test_capacity_trim_evicts_lowest_scoring_runners_up_first(tmp_path):
+    """Within the runner-up tier, lower-scoring runners-up are evicted first."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    c_hi_1 = _make_accuracy_candidate(store, score=0.95, accuracy=0.95, latency=80.0)
+    c_hi_2 = _make_accuracy_candidate(store, score=0.92, accuracy=0.88, latency=65.0)
+    c_mid_1 = _make_accuracy_candidate(store, score=0.85, accuracy=0.60, latency=55.0)
+    c_mid_2 = _make_accuracy_candidate(store, score=0.82, accuracy=0.50, latency=40.0)
+    c_lo_1 = _make_accuracy_candidate(store, score=0.70, accuracy=0.25, latency=10.0)
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=4,
+        elite_per_cell=2,
+        pareto_filter_elites=True,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+
+    assert len(eliminated) == 1
+    assert eliminated[0][0] == c_mid_2
+    assert eliminated[0][1].startswith("capacity trim (max_candidate_num=4")
+    for cid in (c_hi_1, c_hi_2, c_mid_1, c_lo_1):
+        assert store.get_meta(cid).state == "pending"
+
+
+def test_capacity_trim_drops_lowest_cell_champions_when_cells_exceed_cap(tmp_path):
+    """Once every cell is down to its champion, capacity trim evicts the
+    lowest-scoring non-best champions."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    c1 = _make_accuracy_candidate(store, score=0.95, accuracy=0.90, latency=80.0)
+    c2 = _make_accuracy_candidate(store, score=0.85, accuracy=0.60, latency=50.0)
+    c3 = _make_accuracy_candidate(store, score=0.75, accuracy=0.30, latency=20.0)
+    c4 = _make_accuracy_candidate(store, score=0.65, accuracy=0.90, latency=20.0)
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=2,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+    reasons = dict(eliminated)
+
+    assert set(reasons) == {c3, c4}
+    for cid in (c3, c4):
+        assert reasons[cid].startswith("capacity trim (max_candidate_num=2")
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {c1, c2}
+    assert set(algorithm.select(num=2)) == {c1, c2}
+
+
+def test_capacity_trim_protects_unbinned_global_best_and_clamps_non_positive_cap(tmp_path):
+    """The global best is never evicted even when unbinned or when
+    max_candidate_num <= 1."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    c1 = _make_accuracy_candidate(store, score=0.80, accuracy=0.90, latency=80.0)
+    c2 = _make_accuracy_candidate(store, score=0.60, accuracy=0.20, latency=10.0)
+    # Unbinned global best (missing eval.accuracy).
+    best_meta = store.create_root(state="pending")
+    store.update_summary_scores(
+        best_meta.candidate_id,
+        [EvaluationResult(data_id="d1", metric_name="m", score=0.99, reason="test")],
+    )
+    store.update_summary_metrics(best_meta.candidate_id, {"system.latency": 30.0})
+    unbinned_best = best_meta.candidate_id
+
+    alg_cap2 = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=2,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+    eliminated = alg_cap2.eliminate()
+    assert [cid for cid, _ in eliminated] == [c2]
+    assert eliminated[0][1].startswith("capacity trim (max_candidate_num=2")
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {unbinned_best, c1}
+
+    alg_cap0 = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=0,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+    assert alg_cap0.max_candidate_num == 1
+    eliminated_cap0 = alg_cap0.eliminate()
+    assert [cid for cid, _ in eliminated_cap0] == [c1]
+    assert eliminated_cap0[0][1].startswith("capacity trim (max_candidate_num=1")
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {unbinned_best}
+
+
+def test_capacity_trim_does_not_sacrifice_strong_pending_for_weak_evolving(tmp_path):
+    """Consistent with ParetoFrontier, a weak evolving elite loses its capacity
+    slot without forcing a stronger pending elite out; it is retired once it
+    returns to pending."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    strong_best = _make_accuracy_candidate(store, score=0.95, accuracy=0.90, latency=80.0)
+    strong_pending = _make_accuracy_candidate(store, score=0.85, accuracy=0.60, latency=50.0)
+    weak_evolving = _make_accuracy_candidate(store, score=0.60, accuracy=0.20, latency=10.0)
+    store.set_state(weak_evolving, "evolving")
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=2,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+
+    assert algorithm.eliminate() == []
+    assert store.get_meta(strong_best).state == "pending"
+    assert store.get_meta(strong_pending).state == "pending"
+    assert store.get_meta(weak_evolving).state == "evolving"
+
+    # Once the evolving slot finishes and returns to pending, it is retired.
+    store.set_state(weak_evolving, "pending")
+    eliminated = algorithm.eliminate()
+    assert len(eliminated) == 1
+    assert eliminated[0][0] == weak_evolving
+    assert eliminated[0][1].startswith("capacity trim (max_candidate_num=2")
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {
+        strong_best,
+        strong_pending,
+    }
+
+
+def test_capacity_trim_retires_weak_pending_while_stronger_elites_evolving(tmp_path):
+    """When stronger elites are evolving and fill max_candidate_num, a weaker
+    pending elite is retired immediately without triggering empty-pool fallback."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    e1 = _make_accuracy_candidate(store, score=0.95, accuracy=0.90, latency=80.0)
+    e2 = _make_accuracy_candidate(store, score=0.85, accuracy=0.60, latency=50.0)
+    weak_pending = _make_accuracy_candidate(store, score=0.60, accuracy=0.20, latency=10.0)
+    store.set_state(e1, "evolving")
+    store.set_state(e2, "evolving")
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=2,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+    assert len(eliminated) == 1
+    assert eliminated[0][0] == weak_pending
+    assert eliminated[0][1].startswith("capacity trim (max_candidate_num=2")
+    assert store.get_meta(weak_pending).state == "unavailable"
+    assert {m.candidate_id for m in store.get_pool_by_state("evolving")} == {e1, e2}
+
+
+def test_capacity_trim_tiebreaks_by_generation_then_created_at(tmp_path):
+    """On equal avg_score, capacity trim evicts the shallower-generation
+    candidate first, then the older created_at timestamp, matching _archive()
+    and ParetoFrontier tiebreaking."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    best = _make_accuracy_candidate(store, score=0.95, accuracy=0.90, latency=80.0)
+    first_shallow = _make_accuracy_candidate(store, score=0.70, accuracy=0.60, latency=50.0)
+    second_shallow = _make_accuracy_candidate(store, score=0.70, accuracy=0.90, latency=20.0)
+    # Give the lexicographically larger id the older timestamp so eviction cannot
+    # accidentally pass via the final candidate_id tiebreaker.
+    older_shallow, newer_shallow = sorted((first_shallow, second_shallow), reverse=True)
+
+    older_meta = store.get_meta(older_shallow)
+    newer_meta = store.get_meta(newer_shallow)
+    assert older_meta is not None and newer_meta is not None
+    older_meta.created_at = datetime(2026, 1, 1, 0, 0, 0)
+    newer_meta.created_at = datetime(2026, 1, 2, 0, 0, 0)
+    store.save_meta(older_shallow, older_meta)
+    store.save_meta(newer_shallow, newer_meta)
+
+    deeper_meta = store.create_child(best, state="pending")
+    assert deeper_meta is not None and deeper_meta.generation == 1
+    deeper_meta.created_at = datetime(2025, 12, 31, 0, 0, 0)  # older, but deeper generation
+    store.save_meta(deeper_meta.candidate_id, deeper_meta)
+    store.update_summary_scores(
+        deeper_meta.candidate_id,
+        [EvaluationResult(data_id="d1", metric_name="m", score=0.70, reason="test")],
+    )
+    store.update_summary_metrics(
+        deeper_meta.candidate_id,
+        {"eval.accuracy": 0.20, "system.latency": 10.0},
+    )
+    deeper = deeper_meta.candidate_id
+
+    # Step 1 (cap=3): both shallow roots tie on score & generation=0 -> older_shallow evicted first.
+    alg_cap3 = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=3,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+    eliminated_first = alg_cap3.eliminate()
+    assert [cid for cid, _ in eliminated_first] == [older_shallow]
+    assert eliminated_first[0][1].startswith("capacity trim (max_candidate_num=3")
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {
+        best,
+        newer_shallow,
+        deeper,
+    }
+
+    # Step 2 (cap=2): newer_shallow (gen=0, newer) vs deeper (gen=1, older) -> gen=0 evicted first.
+    alg_cap2 = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=2,
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+    eliminated_second = alg_cap2.eliminate()
+    assert [cid for cid, _ in eliminated_second] == [newer_shallow]
+    assert eliminated_second[0][1].startswith("capacity trim (max_candidate_num=2")
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {best, deeper}
+
+
+def test_capacity_trim_noop_at_exact_limit(tmp_path):
+    """When elite count equals max_candidate_num, nothing is trimmed."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    c1 = _make_accuracy_candidate(store, score=0.95, accuracy=0.95, latency=80.0)
+    c2 = _make_accuracy_candidate(store, score=0.92, accuracy=0.88, latency=65.0)
+    c3 = _make_accuracy_candidate(store, score=0.70, accuracy=0.25, latency=10.0)
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        max_candidate_num=3,
+        elite_per_cell=2,
+        pareto_filter_elites=True,
+        seed=1,
+    )
+
+    assert algorithm.eliminate() == []
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {c1, c2, c3}
+
+
+def test_capacity_trim_distinguishes_constraint_non_elite_and_trim_reasons(tmp_path):
+    """In a single eliminate() pass with constraints, per-cell overflow, and
+    archive capacity overflow, each retired candidate receives its exact reason."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    c_hi_1 = _make_constrained_candidate(store, score=0.95, accuracy=0.90, latency=80.0, tokens=2_000.0)
+    c_hi_2 = _make_constrained_candidate(store, score=0.85, accuracy=0.90, latency=80.0, tokens=2_000.0)
+    c_hi_3 = _make_constrained_candidate(store, score=0.75, accuracy=0.90, latency=80.0, tokens=2_000.0)
+    c_lo_1 = _make_constrained_candidate(store, score=0.60, accuracy=0.20, latency=10.0, tokens=2_000.0)
+    over_budget = _make_constrained_candidate(
+        store, score=0.99, accuracy=0.95, latency=5.0, tokens=50_000.0
+    )
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        max_candidate_num=2,
+        elite_per_cell=2,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+
+    reasons = dict(algorithm.eliminate())
+
+    assert set(reasons) == {over_budget, c_hi_3, c_hi_2}
+    assert reasons[over_budget] == "violates cost constraint"
+    assert reasons[c_hi_3] == f"non-elite in cell 2-2 (elite={c_hi_1})"
+    assert reasons[c_hi_2] == "capacity trim (max_candidate_num=2, avg_score=0.8500)"
+    assert {m.candidate_id for m in store.get_pool_by_state("pending")} == {c_hi_1, c_lo_1}
