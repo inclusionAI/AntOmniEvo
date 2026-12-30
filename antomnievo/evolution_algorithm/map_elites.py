@@ -44,13 +44,16 @@ NAMING MAP — the similar-looking methods answer different questions:
     eliminate()                      Who leaves the population after this slot?
     accept_candidate(ctx)            Is the freshly proposed child worth a
                                      validation rollout? (BEFORE val)
+    is_reflection_result_acceptable  Does the reflection winner respect hard
+                                     constraints? (BEFORE val)
 
     _compute_values                  raw descriptor values per candidate
     _resolve_ranges                  low/high bounds per dimension
     _cells                           raw values -> cell key
     _archive                         cell key -> top-k elite candidate ids
     _violates_constraints            does a metric map break a hard budget?
-    _filter_constraints              drop budget-breaking candidates from select()
+    _is_feasible                     does a candidate satisfy hard constraints?
+    _filter_constraints              drop budget-breaking candidates from a pool
 
 Selection mixes three modes, all over archive elites:
 
@@ -181,10 +184,33 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         if not pending:
             return []
 
-        pending = self._filter_constraints(pending)
-        if not pending:
-            logger.info("MAP-Elites select: all pending candidates violate constraints")
-            return []
+        evolving: list[CandidateMeta] | None = None
+        if self.constraints:
+            evolving = store.get_pool_by_state("evolving")
+            # Partition out infeasible candidates across BOTH pending and
+            # evolving whenever at least one feasible candidate exists, so an
+            # over-budget evolving candidate cannot dominate feasible pending
+            # elites. When every alive candidate violates constraints (e.g. an
+            # over-budget root), keep the full pool so evolution does not
+            # deadlock at iteration 0.
+            feasible_pending: list[CandidateMeta] = []
+            skipped_pending: list[CandidateMeta] = []
+            for meta in pending:
+                (feasible_pending if self._is_feasible(meta) else skipped_pending).append(meta)
+            feasible_evolving = [m for m in evolving if self._is_feasible(m)]
+            if feasible_pending or feasible_evolving:
+                if not feasible_pending:
+                    logger.info("MAP-Elites select: all pending candidates violate constraints")
+                    return []
+                for meta in skipped_pending:
+                    logger.info("MAP-Elites skips %s: violates constraints", meta.candidate_id)
+                pending = feasible_pending
+                evolving = feasible_evolving
+            else:
+                logger.info(
+                    "MAP-Elites select: all alive candidates violate constraints; "
+                    "falling back to full pool"
+                )
 
         values, summaries = self._compute_values(pending)
         scored_ids = [m.candidate_id for m in pending if summaries[m.candidate_id].score_list]
@@ -198,7 +224,9 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         # Archive membership is computed over pending + evolving: an evolving
         # elite is still an archive member (just not selectable), so a pending
         # candidate in its cell is NOT promoted to elite by its absence.
-        all_metas = pending + store.get_pool_by_state("evolving")
+        all_metas = pending + (
+            evolving if evolving is not None else store.get_pool_by_state("evolving")
+        )
         all_values, all_summaries = self._compute_values(all_metas)
         # Quality gate BEFORE Pareto (same rule as eliminate()): a zero cost
         # or zero accuracy measurement is broken, not real — never selectable.
@@ -300,22 +328,36 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             return []
 
         values, summaries = self._compute_values(metas)
+        # Hard constraints BEFORE quality gate / Pareto / binning: whenever at
+        # least one feasible candidate exists, infeasible candidates must not
+        # Pareto-dominate feasible elites, displace cell members, stretch
+        # adaptive ranges, or steal global-best protection. When every alive
+        # candidate violates constraints (e.g. an over-budget root), fall back
+        # to the full pool so evolution can recover into the feasible region.
+        constraint_rejects = {
+            cid for cid, summary in summaries.items()
+            if self._violates_constraints(summary.metrics)
+        }
+        feasible_ids = set(values) - constraint_rejects
+        active_ids = feasible_ids if feasible_ids else set(values)
+
         # Quality gate BEFORE Pareto: a measurement with zero cost or zero
         # accuracy is a broken measurement (nothing actually ran), never a
         # real result — retire it instead of letting it compete or haunt the
         # cost axis as an unbeatable phantom.
         quality_rejects = {
-            cid for cid, row in values.items()
-            if self._fails_quality_gate(row)
+            cid for cid in active_ids
+            if self._fails_quality_gate(values[cid])
         }
         # Pareto BEFORE binning, same reason as select(): dominated outliers
         # must not stretch the adaptive bins. Evolving members are never
         # retired below regardless of this classification.
+        healthy_ids = active_ids - quality_rejects
         if self.pareto_filter_elites:
-            survivor_ids = self._filter_dominated_elites(set(values) - quality_rejects, values, summaries)
+            survivor_ids = self._filter_dominated_elites(healthy_ids, values, summaries)
         else:
-            survivor_ids = set(values) - quality_rejects
-        dominated_prebinning = set(values) - survivor_ids - quality_rejects
+            survivor_ids = healthy_ids
+        dominated_prebinning = healthy_ids - survivor_ids
         binned_values = {cid: v for cid, v in values.items() if cid in survivor_ids}
         ranges = self._resolve_ranges(binned_values)
         cells = self._cells(binned_values, ranges)
@@ -325,11 +367,24 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         # Archive members are drawn from the undominated survivors above, so
         # no second Pareto pass is needed.
         elite_ids = raw_elite_ids
-        dominated_elites = set()
         keep = set(elite_ids)
 
-        best = store.get_best_candidate()
-        best_id = best[0].candidate_id if best is not None else None
+        if constraint_rejects and feasible_ids:
+            # Choose global-best protection from feasible candidates only so a
+            # high-scoring over-budget candidate cannot steal best_id.
+            meta_by_id = {m.candidate_id: m for m in metas}
+            best_pool = survivor_ids or feasible_ids
+            best_id = max(
+                best_pool,
+                key=lambda cid: (
+                    summaries[cid].avg_score,
+                    meta_by_id[cid].generation,
+                    meta_by_id[cid].created_at,
+                ),
+            )
+        else:
+            best = store.get_best_candidate()
+            best_id = best[0].candidate_id if best is not None else None
         if best_id:
             keep.add(best_id)
 
@@ -339,12 +394,6 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             # Nothing selectable can be retired; evolving slots will be handled
             # on a later call after they flip back to pending.
             return []
-
-        # Hard constraints win over niche membership — but never drop the global
-        # best, otherwise a run whose root already violates a budget would end.
-        for cid in pending_ids:
-            if cid != best_id and self._violates_constraints(summaries[cid].metrics):
-                keep.discard(cid)
 
         # Trim to capacity, dropping non-elite candidates first (lowest score).
         if len(keep) > self.max_candidate_num:
@@ -357,9 +406,11 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
                     break
                 keep.discard(cid)
 
-        # Never leave the population with zero selectable candidates.
-        if not (keep & set(pending_ids)):
-            fallback = max(pending_ids, key=lambda c: summaries[c].avg_score)
+        # Never leave the live population empty (keep may hold only evolving
+        # elites, which return to pending once their slots complete).
+        if not (keep & set(pending_ids)) and not (keep & evolving_ids):
+            fallback_pool = [cid for cid in pending_ids if cid in active_ids] or pending_ids
+            fallback = max(fallback_pool, key=lambda c: summaries[c].avg_score)
             keep.add(fallback)
 
         eliminated: list[tuple[str, str]] = []
@@ -368,7 +419,7 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
                 continue
             if not store.exists(cid):
                 continue
-            if self._violates_constraints(summaries[cid].metrics):
+            if cid in constraint_rejects and cid not in active_ids:
                 reason = "violates cost constraint"
             elif cid in quality_rejects:
                 reason = "quality gate (zero measurement)"
@@ -413,6 +464,29 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             return CandidateDecision.REJECT
 
         return CandidateDecision.DEFAULT
+
+    def is_reflection_result_acceptable(
+        self,
+        root_metrics: dict[str, float],
+        child_metrics: dict[str, float],
+    ) -> bool:
+        """Hard-constraint gate for reflection winners, mirroring accept_candidate.
+
+        Reflection descendants bypass ``accept_candidate()``; without this gate
+        an over-budget reflection winner would pay for a full val rollout and
+        re-enter the population violating configured constraints. When the chain
+        root already violates a constraint, allow reflection to proceed so the
+        search can recover without deadlocking.
+        """
+        child_violates = self._violates_constraints(child_metrics)
+        root_violates = self._violates_constraints(root_metrics)
+        if child_violates and not root_violates:
+            logger.info(
+                "MAP-Elites vetoes reflection winner: child violates constraints (%s)",
+                child_metrics,
+            )
+            return False
+        return True
 
     # ── feature/grid helpers ─────────────────────────────────────────
 
@@ -669,17 +743,21 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             or row.get("eval.accuracy", None) == 0.0
         )
 
+    def _is_feasible(self, meta: CandidateMeta) -> bool:
+        """True when a candidate's validated metrics satisfy all hard constraints."""
+        summary = self.candidate_store.get_summary(meta.candidate_id)
+        return summary is None or not self._violates_constraints(summary.metrics)
+
     def _filter_constraints(self, metas: list[CandidateMeta]) -> list[CandidateMeta]:
         """Drop candidates whose VALIDATED metrics break a hard budget.
 
-        Used by ``select``. Candidates with no recorded metric for a constrained
-        key are kept (legacy workspaces predate the metrics channel); they are
-        filtered again by ``eliminate`` once their metrics exist.
+        Candidates with no recorded metric for a constrained key are kept
+        (legacy workspaces predate the metrics channel); they are filtered
+        again by ``eliminate`` once their metrics exist.
         """
         kept: list[CandidateMeta] = []
         for meta in metas:
-            summary = self.candidate_store.get_summary(meta.candidate_id)
-            if summary is not None and self._violates_constraints(summary.metrics):
+            if not self._is_feasible(meta):
                 logger.info("MAP-Elites skips %s: violates constraints", meta.candidate_id)
                 continue
             kept.append(meta)

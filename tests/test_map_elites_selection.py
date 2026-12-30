@@ -471,3 +471,162 @@ def test_quality_gate_retires_zero_measurements_before_pareto(tmp_path):
     assert "quality gate (zero measurement)" in reasons[zero_acc]
     assert store.get_meta(healthy).state == "pending"
     assert store.get_meta(phantom).state == "unavailable"
+
+
+# ── hard-constraint ordering, reflection gate, and feasible-first fallback ─
+
+
+def _make_constrained_candidate(
+    store: LocalCandidateStore,
+    score: float,
+    accuracy: float,
+    latency: float,
+    tokens: float,
+) -> str:
+    cid = _make_accuracy_candidate(store, score=score, accuracy=accuracy, latency=latency)
+    store.update_summary_metrics(
+        cid,
+        {"eval.accuracy": accuracy, "system.latency": latency, "system.tokens": tokens},
+    )
+    return cid
+
+
+def test_infeasible_candidate_cannot_dominate_feasible_elite_or_steal_best(tmp_path):
+    """Over-budget candidates must be partitioned out BEFORE Pareto filtering,
+    adaptive range resolution, cell archiving, and global-best selection."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    feasible = _make_constrained_candidate(store, score=0.80, accuracy=0.80, latency=20.0, tokens=4_000.0)
+    infeasible = _make_constrained_candidate(store, score=0.95, accuracy=0.95, latency=10.0, tokens=50_000.0)
+
+    # Adaptive latency range (no value_range) + off-grid token constraint.
+    features = [
+        FeatureSpec(name="eval.accuracy", bins=3, value_range=(0.0, 1.0), scale="linear"),
+        FeatureSpec(name="system.latency", bins=3, scale="linear"),
+    ]
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=features,
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        pareto_filter_elites=True,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+
+    assert eliminated == [(infeasible, "violates cost constraint")]
+    assert store.get_meta(feasible).state == "pending"
+    assert store.get_meta(infeasible).state == "unavailable"
+    # Adaptive range only saw the feasible survivor (20.0), not infeasible (10.0).
+    assert algorithm._range_cache["system.latency"][0] == 20.0
+    assert algorithm.select(1) == [feasible]
+
+
+def test_infeasible_candidate_cannot_displace_feasible_cell_member(tmp_path):
+    """Within the same cell (elite_per_cell=1), a higher-scoring infeasible
+    candidate must not displace a feasible member and leave the cell empty."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    feasible = _make_constrained_candidate(store, score=0.70, accuracy=0.70, latency=30.0, tokens=3_000.0)
+    infeasible = _make_constrained_candidate(store, score=0.90, accuracy=0.70, latency=30.0, tokens=50_000.0)
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+
+    assert eliminated == [(infeasible, "violates cost constraint")]
+    assert store.get_meta(feasible).state == "pending"
+    assert algorithm.select(1) == [feasible]
+
+
+def test_select_ignores_infeasible_evolving_candidate_dominating_pending(tmp_path):
+    """An evolving over-budget candidate must not Pareto-dominate a feasible
+    pending elite inside select()."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    feasible = _make_constrained_candidate(store, score=0.75, accuracy=0.75, latency=25.0, tokens=3_000.0)
+    infeasible = _make_constrained_candidate(store, score=0.95, accuracy=0.95, latency=10.0, tokens=50_000.0)
+    store.set_state(infeasible, "evolving")
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_accuracy_features(),
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        pareto_filter_elites=True,
+        seed=1,
+    )
+
+    assert algorithm.select(1) == [feasible]
+
+
+def test_eliminate_retires_infeasible_pending_while_feasible_elite_evolving(tmp_path):
+    """When a feasible elite is evolving, an infeasible pending candidate must
+    not be kept as a fallback in eliminate() or selected by select()."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    feasible = _make_candidate(store, score=0.70, tokens=3_000.0)
+    infeasible = _make_candidate(store, score=0.95, tokens=50_000.0)
+    store.set_state(feasible, "evolving")
+
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_features(),
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        seed=1,
+    )
+
+    assert algorithm.select(1) == []
+    eliminated = algorithm.eliminate()
+    assert eliminated == [(infeasible, "violates cost constraint")]
+    assert store.get_meta(feasible).state == "evolving"
+    assert store.get_meta(infeasible).state == "unavailable"
+
+
+def test_all_infeasible_population_stays_selectable_until_feasible_arrives(tmp_path, caplog):
+    """When every alive candidate violates a constraint (e.g. an over-budget
+    root), select() must still pick it rather than deadlocking at iter 0; once
+    a feasible child arrives, eliminate() retires the violating root."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    root = _make_candidate(store, score=0.80, tokens=11_000.0)
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_features(),
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        seed=1,
+    )
+
+    with caplog.at_level("INFO"):
+        assert algorithm.select(1) == [root]
+    assert f"MAP-Elites skips {root}" not in caplog.text
+
+    feasible_child = _make_candidate(store, score=0.70, tokens=3_000.0)
+    eliminated = algorithm.eliminate()
+    assert eliminated == [(root, "violates cost constraint")]
+    assert algorithm.select(1) == [feasible_child]
+
+
+def test_all_infeasible_elimination_reports_niche_reason_not_constraint_reason(tmp_path):
+    """When every alive candidate violates constraints (fallback mode), a loser
+    in the same cell is retired for being non-elite rather than misreported as
+    'violates cost constraint' while its equally violating winner survives."""
+    store = LocalCandidateStore(str(tmp_path), cleanup_unavailable=False)
+    winner = _make_candidate(store, score=0.78, tokens=11_000.0)
+    loser = _make_candidate(store, score=0.72, tokens=11_000.0)  # same cell
+    algorithm = MapElitesEvolutionAlgorithm(
+        store,
+        features=_features(),
+        constraints={"system.tokens": ("<=", 5_000.0)},
+        elite_per_cell=1,
+        pareto_filter_elites=False,
+        seed=1,
+    )
+
+    eliminated = algorithm.eliminate()
+
+    assert len(eliminated) == 1
+    assert eliminated[0][0] == loser
+    assert eliminated[0][1].startswith("non-elite in cell")
+    assert store.get_meta(winner).state == "pending"
