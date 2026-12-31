@@ -220,7 +220,7 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
                     "falling back to full pool"
                 )
 
-        values, summaries = self._compute_values(pending)
+        _values, summaries = self._compute_values(pending)
         scored_ids = [m.candidate_id for m in pending if summaries[m.candidate_id].score_list]
 
         if not scored_ids:
