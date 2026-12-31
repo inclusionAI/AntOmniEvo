@@ -51,6 +51,7 @@ NAMING MAP — the similar-looking methods answer different questions:
     _resolve_ranges                  low/high bounds per dimension
     _cells                           raw values -> cell key
     _archive                         cell key -> top-k elite candidate ids
+    _trim_to_capacity                enforce max_candidate_num (runners-up first)
     _violates_constraints            does a metric map break a hard budget?
     _is_feasible                     does a candidate satisfy hard constraints?
 
@@ -157,7 +158,7 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         self.feature_dimensions = [spec.name for spec in self._grid_specs]
         self.feature_bins = [spec.bins for spec in self._grid_specs]
 
-        self.max_candidate_num = max_candidate_num
+        self.max_candidate_num = max(1, max_candidate_num)
         self.elite_per_cell = max(1, elite_per_cell)
         self.exploration_ratio = exploration_ratio
         self.exploitation_ratio = exploitation_ratio
@@ -320,11 +321,13 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
     # ── elimination ──────────────────────────────────────────────────
 
     def eliminate(self) -> list[tuple[str, str]]:
-        """Retire every pending candidate that is not an archive elite.
+        """Retire every pending candidate outside the bounded elite archive.
 
         Keeps: each cell's top-``elite_per_cell`` elites (Pareto-filtered when
-        enabled) and the global best. Everything else pending is retired —
-        the population is the archive, so there is no non-elite pool.
+        enabled) and the global best, trimmed to ``max_candidate_num`` by
+        evicting within-cell runners-up before cell champions so occupied
+        niches stay covered. Everything else pending is retired — the
+        population is the archive, so there is no non-elite pool.
 
         Never retires an ``evolving`` candidate (it finishes its slot first)
         and never retires the global best.
@@ -370,16 +373,14 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
         cells = self._cells(binned_values, ranges)
         archive = self._archive(cells, summaries)
 
-        raw_elite_ids = {cid for ids in archive.values() for cid in ids}
         # Archive members are drawn from the undominated survivors above, so
         # no second Pareto pass is needed.
-        elite_ids = raw_elite_ids
-        keep = set(elite_ids)
+        keep = {cid for ids in archive.values() for cid in ids}
+        meta_by_id = {m.candidate_id: m for m in metas}
 
         if constraint_rejects and feasible_ids:
             # Choose global-best protection from feasible candidates only so a
             # high-scoring over-budget candidate cannot steal best_id.
-            meta_by_id = {m.candidate_id: m for m in metas}
             best_pool = survivor_ids or feasible_ids
             best_id = max(
                 best_pool,
@@ -402,16 +403,9 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             # on a later call after they flip back to pending.
             return []
 
-        # Trim to capacity, dropping non-elite candidates first (lowest score).
-        if len(keep) > self.max_candidate_num:
-            removable = sorted(
-                [cid for cid in keep if cid != best_id and cid not in elite_ids],
-                key=lambda c: summaries[c].avg_score,
-            )
-            for cid in removable:
-                if len(keep) <= self.max_candidate_num:
-                    break
-                keep.discard(cid)
+        capacity_trimmed = self._trim_to_capacity(
+            keep, archive, best_id, summaries, meta_by_id
+        )
 
         # Never leave the live population empty (keep may hold only evolving
         # elites, which return to pending once their slots complete).
@@ -432,6 +426,11 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
                 reason = "quality gate (zero measurement)"
             elif cid in dominated_prebinning:
                 reason = "dominated (pre-binning Pareto)"
+            elif cid in capacity_trimmed:
+                reason = (
+                    f"capacity trim (max_candidate_num={self.max_candidate_num}, "
+                    f"avg_score={summaries[cid].avg_score:.4f})"
+                )
             elif cid in cells:
                 cell = cells[cid]
                 elite = archive.get(cell, [None])[0]
@@ -644,6 +643,59 @@ class MapElitesEvolutionAlgorithm(EvolutionAlgorithm):
             ordered = sorted(cids, key=sort_key, reverse=True)
             archive[cell] = ordered[: self.elite_per_cell]
         return archive
+
+    def _trim_to_capacity(
+        self,
+        keep: set[str],
+        archive: dict[str, list[str]],
+        best_id: str | None,
+        summaries: dict[str, CandidateSummary],
+        meta_by_id: dict[str, CandidateMeta],
+    ) -> set[str]:
+        """Trim ``keep`` in place down to ``max_candidate_num``.
+
+        Two-tier eviction preserves niche coverage before shrinking occupied
+        cells:
+          1. Within-cell runners-up (rank >= 1 when ``elite_per_cell > 1``),
+             lowest ``(avg_score, generation, created_at)`` first.
+          2. Cell champions (rank 0), lowest ``(avg_score, generation,
+             created_at)`` first, once every cell has a single representative.
+
+        ``best_id`` is never evicted. Returns the set of trimmed candidate ids.
+        """
+        if len(keep) <= self.max_candidate_num:
+            return set()
+
+        cell_rank: dict[str, int] = {
+            cid: rank
+            for ids in archive.values()
+            for rank, cid in enumerate(ids)
+        }
+
+        def eviction_key(cid: str) -> tuple[int, float, int, datetime, int, str]:
+            rank = cell_rank.get(cid)
+            tier = -1 if rank is None else (1 if rank == 0 else 0)
+            meta = meta_by_id.get(cid)
+            return (
+                tier,
+                summaries[cid].avg_score,
+                meta.generation if meta else 0,
+                meta.created_at if meta else datetime.min,
+                -(rank or 0),
+                cid,
+            )
+
+        removable = sorted(
+            (cid for cid in keep if cid != best_id),
+            key=eviction_key,
+        )
+        trimmed: set[str] = set()
+        for cid in removable:
+            if len(keep) <= self.max_candidate_num:
+                break
+            keep.discard(cid)
+            trimmed.add(cid)
+        return trimmed
 
     @staticmethod
     def _is_maximize_metric(name: str) -> bool:
