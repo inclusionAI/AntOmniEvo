@@ -1,0 +1,23 @@
+antomnievo/evolution_algorithm/map_elites.py
+  s_0d56277824e6e1::t_7cf676fb37f677 223
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "3f8df0262e98c585f87484419a182082bdbe7fbd",
+  "prompts": {},
+  "sessions": {
+    "s_0d56277824e6e1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6e3f6de8-767c-4686-8252-85abc4bdaa5d",
+        "model": "glink/GLM-5.4-SPOT:glink_domestic"
+      },
+      "human_author": "jacklv111 <114013826+jacklv111@users.noreply.github.com>"
+    }
+  },
+  "trace_turns": {
+    "t_7cf676fb37f677": 67,
+    "t_a3f25e4262f230": 71
+  }
+}
